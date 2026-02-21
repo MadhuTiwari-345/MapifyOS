@@ -1,20 +1,69 @@
 {
-  "short_name": "Mapify OS",
   "name": "Mapify OS - Open Source Maps",
+  "short_name": "Mapify OS",
+  "description": "The open, customizable alternative to Google Maps with built-in authentication, offline support, and developer APIs",
+  "id": "/",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#000000",
+  "orientation": "portrait-primary",
+  "categories": ["maps", "navigation", "travel"],
   "icons": [
     {
       "src": "Logo_transparent.png",
-      "sizes": "192x192",
-      "type": "image/png"
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
     },
     {
       "src": "Logo_transparent.png",
       "sizes": "512x512",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ],
-  "start_url": ".",
-  "display": "standalone",
-  "theme_color": "#000000",
-  "background_color": "#ffffff"
+  "screenshots": [
+    {
+      "src": "Logo_transparent.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "form_factor": "wide"
+    },
+    {
+      "src": "Logo_transparent.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "form_factor": "narrow"
+    }
+  ],
+  "prefer_related_applications": false,
+  "shortcuts": [
+    {
+      "name": "Open Map",
+      "short_name": "Map",
+      "description": "Open the interactive map",
+      "url": "/",
+      "icons": [
+        {
+          "src": "Logo_transparent.png",
+          "sizes": "512x512",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "View Documentation",
+      "short_name": "Docs",
+      "description": "View SDK documentation",
+      "url": "/documentation",
+      "icons": [
+        {
+          "src": "Logo_transparent.png",
+          "sizes": "512x512",
+          "type": "image/png"
+        }
+      ]
+    }
+  ]
 }

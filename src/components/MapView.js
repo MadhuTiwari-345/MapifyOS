@@ -1,19 +1,31 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Link } from 'react-router-dom';
-import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
+import { MapContainer, Marker, Popup, useMap } from 'react-leaflet';
 import { signOut } from 'firebase/auth';
 import { auth } from '../firebase';
 import L from 'leaflet';
-import { X, Layers, MapPin, Navigation, Menu, LayoutDashboard, FileText, LogOut, User, Plus, Minus } from 'lucide-react';
 import 'leaflet/dist/leaflet.css';
 
-// Fix for default markers
+// Import marker icons directly from leaflet package (fixes broken icons in React builds)
+import markerIcon from 'leaflet/dist/images/marker-icon.png';
+import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
+import markerShadow from 'leaflet/dist/images/marker-shadow.png';
+
+// Fix for default markers - use imported icons instead of relative paths
 delete L.Icon.Default.prototype._getIconUrl;
 L.Icon.Default.mergeOptions({
-  iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon-2x.png',
-  iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon.png',
-  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
+  iconRetinaUrl: markerIcon2x,
+  iconUrl: markerIcon,
+  shadowUrl: markerShadow,
 });
+
+import { X, Layers, MapPin, Navigation, Menu, LayoutDashboard, FileText, LogOut, User, Plus, Minus, Wifi, WifiOff, Download, AlertCircle } from 'lucide-react';
+import OfflineRegionSelector from './OfflineRegionSelector';
+import { IndexedDBTileLayer } from '../utils/IndexedDBTileLayer';
+import { getPlaceInfoOffline, searchPOIsOffline, isOnline, createOfflinePopupContent } from '../utils/offlineApi';
+import { subscribeToOnlineStatus, getOfflineModeInfo, getActionForStatus } from '../utils/offlineState';
+
+
 
 // Map layers configuration
 const mapLayers = {
@@ -39,66 +51,128 @@ const mapLayers = {
   }
 };
 
+// Component to handle the IndexedDBTileLayer
+const IndexedDBTileLayerController = ({ url, cacheEnabled = true }) => {
+  const map = useMap();
+  const layerRef = useRef(null);
+
+  useEffect(() => {
+    if (!map) return;
+
+    // Remove existing tile layer if present
+    if (layerRef.current) {
+      map.removeLayer(layerRef.current);
+    }
+
+    // Create new IndexedDBTileLayer
+    const tileLayer = new IndexedDBTileLayer(url, {
+      cacheEnabled: cacheEnabled,
+      crossOrigin: 'anonymous',
+      maxZoom: 19,
+      minZoom: 0
+    });
+
+    tileLayer.addTo(map);
+    layerRef.current = tileLayer;
+
+    return () => {
+      if (layerRef.current) {
+        map.removeLayer(layerRef.current);
+        layerRef.current = null;
+      }
+    };
+  }, [map, url, cacheEnabled]);
+
+  return null;
+};
+
+// Helper function to safely format coordinates
+const formatCoord = (value, decimals = 4) => {
+  if (value === undefined || value === null) return 'N/A';
+  const num = Number(value);
+  if (isNaN(num)) return 'N/A';
+  return num.toFixed(decimals);
+};
+
 // Component to handle map events and location
 const MapController = ({ onLocationFound, searchResults, onMarkerClick }) => {
   const map = useMap();
   const [locationSet, setLocationSet] = useState(false);
+  
+  // 🚨 FETCH LOCK: Prevent re-trigger loop - use ref to track if fetch is in progress
+  const isFetchingRef = useRef(false);
+  const lastFetchCoordsRef = useRef(null);
+  // Track active click to prevent rapid repeated clicks
+  const lastClickTimeRef = useRef(0);
+  const CLICK_DEBOUNCE_MS = 500; // Prevent clicks within 500ms
 
-  // Function to get place information from coordinates
-  const getPlaceInfo = async (lat, lng) => {
-    try {
-      // First, get basic address info from Nominatim reverse geocoding
-      const nominatimResponse = await fetch(
-        `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`
-      );
-      const nominatimData = await nominatimResponse.json();
-
-      // Then, get detailed tags from Overpass API
-      const overpassQuery = `
-        [out:json][timeout:10];
-        (
-          way(around:10,${lat},${lng});
-          node(around:10,${lat},${lng});
-          relation(around:10,${lat},${lng});
-        );
-        out tags;
-      `;
-
-      const overpassResponse = await fetch('https://overpass-api.de/api/interpreter', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: `data=${encodeURIComponent(overpassQuery)}`
-      });
-      const overpassData = await overpassResponse.json();
-
-      // Find the most relevant element with useful tags
-      const relevantElement = overpassData.elements.find(element => 
-        element.tags && (
-          element.tags.name || 
-          element.tags.amenity || 
-          element.tags.shop || 
-          element.tags.building ||
-          element.tags.leisure ||
-          element.tags.tourism
-        )
-      );
-
+  // Function to get place information from coordinates - with proper fetch guard
+  const getPlaceInfo = useCallback(async (lat, lng) => {
+    // 🚨 DEBOUNCE: Prevent rapid clicks from triggering multiple fetches
+    const now = Date.now();
+    if (now - lastClickTimeRef.current < CLICK_DEBOUNCE_MS) {
+      console.log('⏳ Debouncing click - too soon after last click');
       return {
-        nominatim: nominatimData,
-        overpass: relevantElement
+        offline: true,
+        nominatim: {
+          name: 'Loading...',
+          display_name: 'Please wait...'
+        },
+        overpass: null,
+        offlineMessage: 'Request debounced'
       };
+    }
+    lastClickTimeRef.current = now;
+
+    // Prevent duplicate fetches for same coordinates
+    const coordKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    
+    // If already fetching this exact location, skip
+    if (isFetchingRef.current && lastFetchCoordsRef.current === coordKey) {
+      console.log('⏳ Skipping duplicate fetch for', coordKey);
+      return {
+        offline: true,
+        nominatim: {
+          name: 'Loading...',
+          display_name: 'Fetching location details...'
+        },
+        overpass: null,
+        offlineMessage: 'Request in progress'
+      };
+    }
+    
+    // Mark as fetching
+    isFetchingRef.current = true;
+    lastFetchCoordsRef.current = coordKey;
+    
+    try {
+      const result = await getPlaceInfoOffline(lat, lng);
+      
+      // 🚨 Reset fetch lock immediately after getting response
+      // The offlineApi has its own cooldown, we don't need to keep the lock here
+      isFetchingRef.current = false;
+      
+      return result;
     } catch (error) {
       console.error('Error fetching place info:', error);
-      return null;
+      // Reset fetch lock on error too
+      isFetchingRef.current = false;
+      return {
+        offline: true,
+        nominatim: {
+          name: 'Location',
+          display_name: `Latitude: ${lat.toFixed(4)}, Longitude: ${lng.toFixed(4)}`
+        },
+        overpass: null
+      };
     }
-  };
+    // Removed the finally block with timeout - the offlineApi cooldown handles the rate limiting
+  }, []);
 
   // Function to format category/type
-  const formatCategory = (tags) => {
+  const formatCategory = useCallback((tags) => {
     if (!tags) return null;
-    
+
     const categoryMap = {
       amenity: tags.amenity,
       shop: tags.shop,
@@ -116,10 +190,10 @@ const MapController = ({ onLocationFound, searchResults, onMarkerClick }) => {
       }
     }
     return null;
-  };
+  }, []);
 
   // Function to create popup content
-  const createPopupContent = (placeInfo) => {
+  const createPopupContent = useCallback((placeInfo) => {
     if (!placeInfo) {
       return `
         <div class="p-3 min-w-64">
@@ -130,9 +204,27 @@ const MapController = ({ onLocationFound, searchResults, onMarkerClick }) => {
       `;
     }
 
+    // Handle offline case
+    if (placeInfo.offline && placeInfo.offlineMessage) {
+      return `
+        <div class="p-3 min-w-64">
+          <div class="bg-orange-50 border border-orange-200 rounded-md p-3 mb-3">
+            <p class="text-sm text-orange-800">
+              📡 ${placeInfo.offlineMessage}
+            </p>
+          </div>
+          <div class="text-center">
+            <p class="text-xs text-gray-600 font-mono">
+              ${formatCoord(placeInfo.nominatim?.lat)}, ${formatCoord(placeInfo.nominatim?.lon)}
+            </p>
+          </div>
+        </div>
+      `;
+    }
+
     const { nominatim, overpass } = placeInfo;
     const tags = overpass?.tags || {};
-    
+
     // Extract information
     const placeName = tags.name || nominatim.name || nominatim.display_name?.split(',')[0] || 'Unknown Location';
     const category = formatCategory(tags);
@@ -140,7 +232,7 @@ const MapController = ({ onLocationFound, searchResults, onMarkerClick }) => {
     const phone = tags.phone || tags['contact:phone'];
     const website = tags.website || tags['contact:website'] || tags.url;
     const openingHours = tags.opening_hours;
-    
+
     // Build address for copying
     let copyableAddress = '';
     if (tags['addr:housenumber'] && tags['addr:street']) {
@@ -155,15 +247,15 @@ const MapController = ({ onLocationFound, searchResults, onMarkerClick }) => {
       <div class="p-3 min-w-64 max-w-80">
         <!-- Place Name -->
         <h3 class="font-bold text-lg text-gray-900 mb-2 leading-tight">${placeName}</h3>
-        
+
         <!-- Category -->
         ${category ? `<div class="inline-block bg-blue-100 text-blue-800 text-xs font-medium px-2 py-1 rounded-full mb-3">${category}</div>` : ''}
-        
+
         <!-- Full Address -->
         <div class="mb-3">
           <p class="text-sm text-gray-600 leading-relaxed">${fullAddress}</p>
         </div>
-        
+
         <!-- Contact Information -->
         <div class="space-y-2 mb-3">
     `;
@@ -207,10 +299,10 @@ const MapController = ({ onLocationFound, searchResults, onMarkerClick }) => {
 
     content += `
         </div>
-        
+
         <!-- Copy Address Button -->
         <div class="pt-2 border-t border-gray-200">
-          <button 
+          <button
             onclick="navigator.clipboard.writeText('${copyableAddress.replace(/'/g, "\\'")}').then(() => {
               const btn = event.target;
               const originalText = btn.textContent;
@@ -235,7 +327,7 @@ const MapController = ({ onLocationFound, searchResults, onMarkerClick }) => {
     `;
 
     return content;
-  };
+  }, [formatCategory]);
 
   useEffect(() => {
     // Only set location once when component mounts
@@ -260,7 +352,7 @@ const MapController = ({ onLocationFound, searchResults, onMarkerClick }) => {
     // Add click handler for map
     const handleMapClick = async (e) => {
       const { lat, lng } = e.latlng;
-      
+
       // Show loading popup
       const loadingPopup = L.popup()
         .setLatLng([lat, lng])
@@ -276,7 +368,7 @@ const MapController = ({ onLocationFound, searchResults, onMarkerClick }) => {
 
       // Get place information
       const placeInfo = await getPlaceInfo(lat, lng);
-      
+
       // Update popup with actual content
       const content = createPopupContent(placeInfo);
       loadingPopup.setContent(content);
@@ -302,6 +394,10 @@ const MapView = ({ user }) => {
   const [loading, setLoading] = useState(false);
   const [selectedMarker, setSelectedMarker] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [isOnlineStatus, setIsOnlineStatus] = useState(navigator.onLine);
+  const [toast, setToast] = useState(null);
+  const [showOfflineSelector, setShowOfflineSelector] = useState(false);
+  const [offlineModeInfo, setOfflineModeInfo] = useState(null);
   const mapRef = useRef();
 
   const handleSignOut = async () => {
@@ -314,6 +410,45 @@ const MapView = ({ user }) => {
 
   const handleLocationFound = (location) => {
     setUserLocation(location);
+  };
+
+  // Enhanced network status detection with offline state management
+  useEffect(() => {
+    // Subscribe to online status changes
+    const unsubscribe = subscribeToOnlineStatus((online) => {
+      setIsOnlineStatus(online);
+      
+      // Update offline mode info
+      if (!online) {
+        setOfflineModeInfo(getOfflineModeInfo());
+      }
+
+      if (online) {
+        setToast({ 
+          message: '🟢 Back online - all features available', 
+          type: 'success' 
+        });
+      } else {
+        setToast({ 
+          message: '🟠 You are offline - cached tiles will be used', 
+          type: 'warning' 
+        });
+      }
+      
+      // Auto-dismiss toast after 4 seconds
+      setTimeout(() => setToast(null), 4000);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // Handle region saved callback
+  const handleRegionSaved = (regionName, tileCount) => {
+    setToast({
+      message: `Successfully saved "${regionName}" with ${tileCount} tiles for offline use`,
+      type: 'success'
+    });
+    setTimeout(() => setToast(null), 4000);
   };
 
   // Function to format category/type
@@ -341,6 +476,31 @@ const MapView = ({ user }) => {
 
   // Enhanced popup content for search results with API data
   const createEnhancedPopupContent = (placeInfo) => {
+    // Handle offline case
+    if (placeInfo.offline && placeInfo.offlineMessage) {
+      const searchResult = placeInfo.searchResult;
+      return `
+        <div class="p-3 min-w-64 max-w-80">
+          <h3 class="font-bold text-lg text-gray-900 mb-2 leading-tight">${searchResult.name}</h3>
+          <div class="bg-orange-50 border border-orange-200 rounded-md p-3 mb-3">
+            <p class="text-sm text-orange-800">
+              📡 ${placeInfo.offlineMessage}
+            </p>
+          </div>
+          ${searchResult.address ? `
+          <div class="mb-3">
+            <p class="text-sm text-gray-600 leading-relaxed">${searchResult.address}</p>
+          </div>
+          ` : ''}
+          <div class="text-center">
+            <p class="text-xs text-gray-600 font-mono">
+              ${searchResult.lat?.toFixed(4)}, ${searchResult.lng?.toFixed(4)}
+            </p>
+          </div>
+        </div>
+      `;
+    }
+
     const { nominatim, overpass, searchResult } = placeInfo;
     const tags = overpass?.tags || {};
     
@@ -535,56 +695,25 @@ const MapView = ({ user }) => {
 
     setLoading(true);
     try {
-      // Parse search query to determine POI type
-      const query = searchQuery.toLowerCase();
-      let poiType = 'amenity';
-      
-      if (query.includes('hospital')) poiType = 'hospital';
-      else if (query.includes('pharmacy')) poiType = 'pharmacy';
-      else if (query.includes('clinic')) poiType = 'clinic';
-      else if (query.includes('restaurant')) poiType = 'restaurant';
-      else if (query.includes('gas') || query.includes('fuel')) poiType = 'fuel';
-      else if (query.includes('bank')) poiType = 'bank';
-      else if (query.includes('school')) poiType = 'school';
+      const searchResult = await searchPOIsOffline(userLocation, searchQuery);
 
-      // Use Overpass API to search for nearby POIs within 2km radius
-      const overpassQuery = `
-        [out:json][timeout:25];
-        (
-          node["amenity"="${poiType}"](around:2000,${userLocation.lat},${userLocation.lng});
-          way["amenity"="${poiType}"](around:2000,${userLocation.lat},${userLocation.lng});
-          relation["amenity"="${poiType}"](around:2000,${userLocation.lat},${userLocation.lng});
-        );
-        out center;
-      `;
-
-      const response = await fetch('https://overpass-api.de/api/interpreter', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: `data=${encodeURIComponent(overpassQuery)}`
-      });
-
-      const data = await response.json();
-      
-      const results = data.elements
-        .filter(element => element.lat && element.lon)
-        .map(element => ({
-          id: element.id,
-          name: element.tags?.name || `${poiType.charAt(0).toUpperCase() + poiType.slice(1)}`,
-          type: element.tags?.amenity || poiType,
-          lat: element.lat || element.center?.lat,
-          lng: element.lon || element.center?.lon,
-          address: element.tags?.['addr:full'] || element.tags?.['addr:street'] || '',
-          phone: element.tags?.phone || '',
-          website: element.tags?.website || ''
-        }))
-        .slice(0, 20); // Limit to 20 results
-
-      setSearchResults(results);
+      if (searchResult.offline || searchResult.results.length === 0) {
+        setToast({
+          message: searchResult.message || 'No results found',
+          type: searchResult.offline ? 'warning' : 'info'
+        });
+        setTimeout(() => setToast(null), 4000);
+        setSearchResults([]);
+      } else {
+        setSearchResults(searchResult.results);
+      }
     } catch (error) {
       console.error('Error searching POIs:', error);
+      setToast({
+        message: 'Search failed - please try again',
+        type: 'error'
+      });
+      setTimeout(() => setToast(null), 4000);
     }
     setLoading(false);
   };
@@ -595,8 +724,23 @@ const MapView = ({ user }) => {
   };
 
 
+  // Fetch guard for handleMarkerClick - prevent repeated calls
+  const markerClickRef = useRef(false);
+  const lastMarkerClickRef = useRef(null);
+
   const handleMarkerClick = async (result) => {
     setSelectedMarker(result);
+    
+    // 🚨 FETCH GUARD: Prevent duplicate clicks on same marker
+    const markerKey = `${result.lat?.toFixed(4)},${result.lng?.toFixed(4)}`;
+    if (markerClickRef.current && lastMarkerClickRef.current === markerKey) {
+      console.log('⏳ Skipping duplicate marker click for', markerKey);
+      return;
+    }
+    
+    // Mark as processing
+    markerClickRef.current = true;
+    lastMarkerClickRef.current = markerKey;
     
     // Navigate to the selected location on the map with better zoom
     if (mapRef.current && result.lat && result.lng) {
@@ -621,52 +765,18 @@ const MapView = ({ user }) => {
           `)
           .openOn(mapRef.current);
 
-        // Get detailed place information
+        // Get detailed place information with offline support
+        // Use the guarded getPlaceInfoOffline from offlineApi which has built-in cooldown
         try {
-          // Use the same APIs as the click handler
-          const nominatimResponse = await fetch(
-            `https://nominatim.openstreetmap.org/reverse?format=json&lat=${result.lat}&lon=${result.lng}&zoom=18&addressdetails=1`
-          );
-          const nominatimData = await nominatimResponse.json();
-
-          const overpassQuery = `
-            [out:json][timeout:10];
-            (
-              way(around:10,${result.lat},${result.lng});
-              node(around:10,${result.lat},${result.lng});
-              relation(around:10,${result.lat},${result.lng});
-            );
-            out tags;
-          `;
-
-          const overpassResponse = await fetch('https://overpass-api.de/api/interpreter', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/x-www-form-urlencoded',
-            },
-            body: `data=${encodeURIComponent(overpassQuery)}`
-          });
-          const overpassData = await overpassResponse.json();
-
-          const relevantElement = overpassData.elements.find(element => 
-            element.tags && (
-              element.tags.name === result.name ||
-              element.tags.amenity || 
-              element.tags.shop || 
-              element.tags.building ||
-              element.tags.leisure ||
-              element.tags.tourism
-            )
-          );
+          const placeInfo = await getPlaceInfoOffline(result.lat, result.lng);
 
           // Create enhanced popup content combining search result and API data
-          const placeInfo = {
-            nominatim: nominatimData,
-            overpass: relevantElement,
+          const enhancedPlaceInfo = {
+            ...placeInfo,
             searchResult: result // Include original search result data
           };
 
-          const content = createEnhancedPopupContent(placeInfo);
+          const content = createEnhancedPopupContent(enhancedPlaceInfo);
           loadingPopup.setContent(content);
           
         } catch (error) {
@@ -674,6 +784,13 @@ const MapView = ({ user }) => {
           // Fallback to basic search result info
           const basicContent = createBasicPopupContent(result);
           loadingPopup.setContent(basicContent);
+        } finally {
+          // Reset the fetch guard after a delay
+          setTimeout(() => {
+            if (lastMarkerClickRef.current === markerKey) {
+              markerClickRef.current = false;
+            }
+          }, 2000);
         }
       }, 1200); // Wait for map animation to complete
     }
@@ -795,16 +912,23 @@ const MapView = ({ user }) => {
               type="text" 
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search hospitals, pharmacies, clinics..."
-              className="outline-none text-[16px] bg-transparent w-full text-black font-normal px-4 placeholder-gray-500"
-              disabled={loading}
+              placeholder={isOnlineStatus ? "Search hospitals, pharmacies, clinics..." : "Search unavailable offline"}
+              className={`outline-none text-[16px] bg-transparent w-full text-black font-normal px-4 placeholder-gray-500 ${!isOnlineStatus ? 'opacity-50 cursor-not-allowed' : ''}`}
+              disabled={loading || !isOnlineStatus}
             />
           </div>
         </form>
       </div>
 
-      {/* Layer Selector */}
-      <div className="absolute bottom-4 right-4 z-[1000]">
+      {/* Layer Selector and Offline Button */}
+      <div className="absolute bottom-4 right-4 z-[1000] flex flex-col space-y-2">
+        <button
+          onClick={() => setShowOfflineSelector(!showOfflineSelector)}
+          className="bg-white p-3 rounded-lg shadow-lg hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-primary-500"
+          title="Offline Regions"
+        >
+          <Download className="h-5 w-5 text-gray-700" />
+        </button>
         <div className="relative">
           <button
             onClick={() => setShowLayerSelector(!showLayerSelector)}
@@ -812,7 +936,7 @@ const MapView = ({ user }) => {
           >
             <Layers className="h-5 w-5 text-gray-700" />
           </button>
-          
+
           {showLayerSelector && (
             <div className="absolute right-0 bottom-full mb-2 w-48 bg-white rounded-lg shadow-lg border border-gray-200">
               <div className="p-2">
@@ -888,15 +1012,23 @@ const MapView = ({ user }) => {
         zoomControl={false}
         attributionControl={false}
       >
-        <TileLayer
-          url={mapLayers[currentLayer].url}
-          attribution=""
+        <IndexedDBTileLayerController 
+          url={mapLayers[currentLayer].url} 
+          cacheEnabled={true}
         />
         
         <MapController
           onLocationFound={handleLocationFound}
           searchResults={searchResults}
           onMarkerClick={handleMarkerClick}
+        />
+
+        {/* Offline Region Selector */}
+        <OfflineRegionSelector
+          isOpen={showOfflineSelector}
+          onClose={() => setShowOfflineSelector(false)}
+          onRegionSaved={handleRegionSaved}
+          currentLayerUrl={mapLayers[currentLayer].url}
         />
 
         {/* User location marker */}
@@ -973,6 +1105,72 @@ const MapView = ({ user }) => {
           <Minus className="h-5 w-5 text-gray-700" />
         </button>
       </div>
+
+      {/* Network Status Indicator */}
+      <div className="absolute top-20 left-4 z-[1000]">
+        <div className={`flex items-center space-x-2 px-3 py-2 rounded-lg shadow-lg border transition-all ${
+          isOnlineStatus
+            ? 'bg-green-100 text-green-800 border-green-200'
+            : 'bg-orange-100 text-orange-800 border-orange-200'
+        }`}>
+          {isOnlineStatus ? (
+            <>
+              <Wifi className="h-4 w-4 animate-pulse" />
+              <span className="text-sm font-medium">Online</span>
+            </>
+          ) : (
+            <>
+              <WifiOff className="h-4 w-4" />
+              <span className="text-sm font-medium">Offline Mode</span>
+            </>
+          )}
+        </div>
+        
+        {/* Offline Mode Details */}
+        {!isOnlineStatus && offlineModeInfo && (
+          <div className="mt-2 bg-orange-50 border border-orange-200 rounded-lg shadow-lg p-3 w-56">
+            <div className="flex items-start space-x-2">
+              <AlertCircle className="h-4 w-4 text-orange-600 mt-0.5 flex-shrink-0" />
+              <div className="text-sm text-orange-800">
+                <p className="font-semibold mb-2">Limited Features Offline</p>
+                <p className="text-xs mb-2">You can:</p>
+                <ul className="text-xs space-y-1 list-disc list-inside">
+                  <li>View cached maps</li>
+                  <li>Zoom & pan</li>
+                  <li>Add markers</li>
+                </ul>
+                <p className="text-xs mt-2 text-orange-700">
+                  Go online for search, place details, and new tiles
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Toast Notifications */}
+      {toast && (
+        <div className="absolute top-28 left-4 z-[1200]">
+          <div className={`flex items-center space-x-3 px-4 py-3 rounded-lg shadow-lg border ${
+            toast.type === 'success'
+              ? 'bg-green-50 text-green-800 border-green-200'
+              : 'bg-orange-50 text-orange-800 border-orange-200'
+          }`}>
+            {toast.type === 'success' ? (
+              <Wifi className="h-5 w-5 flex-shrink-0" />
+            ) : (
+              <WifiOff className="h-5 w-5 flex-shrink-0" />
+            )}
+            <span className="text-sm font-medium">{toast.message}</span>
+            <button
+              onClick={() => setToast(null)}
+              className="ml-2 text-gray-400 hover:text-gray-600"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
