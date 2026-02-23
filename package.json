@@ -37,12 +37,6 @@
     "functions:deploy": "firebase deploy --only functions",
     "functions:logs": "firebase functions:log"
   },
-  "eslintConfig": {
-    "extends": [
-      "react-app",
-      "react-app/jest"
-    ]
-  },
   "browserslist": {
     "production": [
       ">0.2%",
